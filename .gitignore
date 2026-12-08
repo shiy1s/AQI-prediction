@@ -9,11 +9,15 @@ venv/
 .pytest_cache/
 .mypy_cache/
 
-# Model and dataset artifacts (add deliberately after validation)
+# Model and dataset artifacts
 *.pkl
 *.joblib
 *.parquet
 *.csv
+
+# Allow validated project files
+!aqi_model.pkl
+!AQI_Combined_Dataset.csv
 
 # Node
 node_modules/
