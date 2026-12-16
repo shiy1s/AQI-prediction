@@ -1,6 +1,7 @@
 import joblib
 import pandas as pd
 import plotly.express as px
+import requests
 import streamlit as st
 from pathlib import Path
 
@@ -14,6 +15,7 @@ st.set_page_config(
 ROOT = Path(__file__).resolve().parent
 DATA_PATH = ROOT / "AQI_Combined_Dataset.csv"
 MODEL_PATH = ROOT / "aqi_model.pkl"
+LIVE_AQI_URL = "https://api.dharun.dev/v1/air-quality"
 
 # ----------------------------- Data loading ----------------------------
 @st.cache_data
@@ -29,6 +31,27 @@ def load_data():
 @st.cache_resource
 def load_model_package():
     return joblib.load(MODEL_PATH)
+
+
+@st.cache_data(ttl=900)
+def fetch_live_aqi(city_name):
+    """Fetch CPCB station AQI and pollutant sub-indices for one city."""
+    response = requests.get(
+        LIVE_AQI_URL,
+        params={"city": city_name},
+        timeout=15,
+    )
+    response.raise_for_status()
+    payload = response.json()
+
+    if payload.get("error"):
+        message = payload["error"].get("message", "The AQI service returned an error.")
+        raise RuntimeError(message)
+
+    stations = payload.get("data", [])
+    if not isinstance(stations, list):
+        raise ValueError("Unexpected response format from the live AQI service.")
+    return stations
 
 
 df = load_data()
@@ -61,10 +84,100 @@ city = st.sidebar.selectbox("Historical city", available_cities)
 # ------------------------------- Header ---------------------------------
 st.title("AirSense AI")
 st.caption("Air Quality Monitoring & Next-Day AQI Prediction")
-st.info(
-    "Live station data is not connected yet. Historical charts use the "
-    "repository dataset; the forecast below is a manual-input model prediction."
+
+# ----------------------------- Live monitoring --------------------------
+st.subheader("Live AQI monitoring")
+st.caption(
+    "Latest available readings from CPCB monitoring stations. "
+    "Station updates are provided by the data source and may not be instantaneous."
 )
+
+live_cities = ["Bengaluru", "Chennai", "Delhi", "Kolkata", "Mumbai"]
+live_city_col, refresh_col = st.columns([3, 1])
+with live_city_col:
+    live_city = st.selectbox("Live AQI city", live_cities)
+with refresh_col:
+    st.write("")
+    st.write("")
+    refresh_live = st.button("Refresh live data", use_container_width=True)
+
+if refresh_live:
+    fetch_live_aqi.clear()
+
+try:
+    live_stations = fetch_live_aqi(live_city)
+
+    if not live_stations:
+        st.warning(f"No CPCB station readings were returned for {live_city}.")
+    else:
+        station_names = [
+            str(item.get("station", f"Station {index + 1}"))
+            for index, item in enumerate(live_stations)
+        ]
+        selected_station_name = st.selectbox(
+            "Monitoring station",
+            station_names,
+            key="live_station_select",
+        )
+        selected_station = next(
+            (
+                item for item in live_stations
+                if str(item.get("station", "")) == selected_station_name
+            ),
+            live_stations[0],
+        )
+
+        aqi_value = selected_station.get("aqi")
+        category = selected_station.get("category", "Not available")
+        last_update = selected_station.get("last_update", "Not available")
+
+        aqi_col, category_col, update_col = st.columns(3)
+        aqi_col.metric(
+            "Current station AQI",
+            f"{aqi_value}" if aqi_value is not None else "N/A",
+        )
+        category_col.metric("AQI category", str(category))
+        update_col.metric("Last updated", str(last_update))
+
+        st.caption(f"Station: {selected_station_name}")
+
+        pollutant_data = selected_station.get("pollutants") or {}
+        pollutant_labels = {
+            "PM2.5": "PM2.5",
+            "PM10": "PM10",
+            "NO2": "NO₂",
+            "SO2": "SO₂",
+            "CO": "CO",
+            "OZONE": "Ozone",
+            "NH3": "NH₃",
+        }
+        pollutant_values = []
+        for key, label in pollutant_labels.items():
+            details = pollutant_data.get(key) or {}
+            value = details.get("avg")
+            if value is not None:
+                pollutant_values.append((label, value))
+
+        st.markdown("**Pollutant sub-indices**")
+        if pollutant_values:
+            metric_columns = st.columns(min(len(pollutant_values), 4))
+            for index, (label, value) in enumerate(pollutant_values):
+                metric_columns[index % len(metric_columns)].metric(label, str(value))
+        else:
+            st.info("Pollutant sub-index values are not available for this station.")
+
+        st.caption(
+            "Source: CPCB monitoring stations via data.gov.in and India API. "
+            "Pollutant values above are AQI sub-indices, not raw pollutant "
+            "concentrations (µg/m³ or mg/m³). "
+            "[API documentation](https://api.dharun.dev/docs/air-quality)."
+        )
+except requests.RequestException as error:
+    st.error(f"Could not connect to the live AQI service: {error}")
+except (ValueError, RuntimeError, KeyError) as error:
+    st.error(f"Live AQI data could not be displayed: {error}")
+
+st.divider()
 
 # -------------------------- Historical analysis ------------------------
 city_data = df[df["City"] == city].sort_values("Timestamp")
