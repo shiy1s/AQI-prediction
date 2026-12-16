@@ -1,85 +1,69 @@
 # AirSense AI — AQI Prediction
 
-AirSense AI is a full-stack air-quality application in development. The goal is to retrieve current pollutant readings and AQI from a verified data provider, run a validated machine-learning model, and present the results in a public web dashboard.
+AirSense AI is a Streamlit application for exploring historical air-pollution data and estimating next-day AQI with a trained Random Forest model.
 
-## Project status
+## Current status
 
-This repository currently contains the initial application scaffold.
+- [x] Historical city-level pollutant trend dashboard
+- [x] Load the saved Random Forest model and its preprocessing objects
+- [x] Manual next-day AQI prediction using the model's verified feature order
+- [ ] Connect and validate a live air-quality data provider
+- [ ] Display verified live station readings separately from model forecasts
+- [ ] Add automated tests and deployment configuration
 
-- [x] Create project structure
-- [ ] Inspect and validate the trained `aqi model.pkl`
-- [ ] Confirm model input features, preprocessing, and prediction target
-- [ ] Select and verify a live AQI data provider
-- [ ] Implement live data ingestion and validation
-- [ ] Connect live pollutant readings to the ML model
-- [ ] Build historical and city comparison features
-- [ ] Add database and optional user accounts
-- [ ] Deploy and test concurrent users
+**Data integrity:** Historical observations, manually entered prediction inputs, live observations, and model forecasts must remain clearly distinguished. The app does not generate placeholder live readings. Live station data is not connected yet.
 
-**Important:** Live values and ML predictions must be shown separately. The app must not label a current observation as a forecast. No demo or fabricated AQI readings are used.
+## Model details
 
-## Architecture
+- Algorithm: Random Forest Regressor
+- Target: next-day AQI (`Tomorrow_AQI`)
+- Pollutant inputs: PM2.5, PM10, NO2, NH3, SO2
+- Additional inputs: current AQI and one-hot city encoding
+- Scaler: saved MinMaxScaler, applied only to the five pollutant inputs
+- Supported model cities: Bengaluru (reference category), Chennai, Delhi, Kolkata, Mumbai
+- Kochi is not supported by the trained model.
 
-- **Frontend:** React + Vite
-- **Backend:** Python + FastAPI
-- **ML:** scikit-learn (existing model to be inspected before integration)
-- **Database:** PostgreSQL (planned; not connected yet)
-
-## Repository layout
-
-```text
-backend/
-  app/
-    main.py
-  requirements.txt
-frontend/
-  src/
-    App.jsx
-    main.jsx
-    styles.css
-  index.html
-  package.json
-.gitignore
-README.md
-```
+The app loads the existing `aqi_model.pkl`; it does not retrain or modify the model.
 
 ## Run locally
 
-### Backend
-
-From the repository root:
+Python 3.11 is recommended.
 
 ```bash
 python -m venv .venv
 ```
 
-Activate the virtual environment, then:
+Activate the environment, then install dependencies:
 
 **Windows PowerShell**
 ```powershell
 .venv\Scripts\Activate.ps1
-pip install -r backend/requirements.txt
-uvicorn app.main:app --app-dir backend --reload
+pip install -r requirements.txt
+streamlit run app.py
 ```
 
 **macOS / Linux**
 ```bash
 source .venv/bin/activate
-pip install -r backend/requirements.txt
-uvicorn app.main:app --app-dir backend --reload
+pip install -r requirements.txt
+streamlit run app.py
 ```
 
-Backend health endpoint: `http://127.0.0.1:8000/health`  
-Interactive API documentation: `http://127.0.0.1:8000/docs`
+## Repository files
 
-### Frontend
-
-In a second terminal:
-
-```bash
-cd frontend
-npm install
-npm run dev
+```text
+app.py
+requirements.txt
+.streamlit/config.toml
+AIR_SENSE.ipynb
+AQI_Combined_Dataset.csv
+aqi_model.pkl
+README.md
 ```
 
-The frontend currently displays project setup status only. Live AQI and model prediction are not implemented until the provider and model are verified.
+## Limitations
+
+- The historical dataset is not a live feed.
+- Manual predictions depend on the quality and accuracy of user-entered readings.
+- The trained model's city encoding does not include Kochi.
+- Predictions are estimates and must not be presented as official CPCB AQI measurements.
