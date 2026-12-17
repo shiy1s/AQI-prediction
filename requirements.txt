@@ -1,5 +1,5 @@
 streamlit==1.68.0
-pandas
+pandas>=2.0,<3.0
 plotly
 scikit-learn==1.6.1
 joblib
