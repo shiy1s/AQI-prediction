@@ -1,6 +1,9 @@
 import unittest
 
-from aqi_utils import (\n    aqi_category, cpcb_aqi_from_concentrations, numeric_value,\n    parse_open_meteo_daily_means, parse_station_payload, pollutant_subindices,\n)
+from aqi_utils import (
+    aqi_category, cpcb_aqi_from_concentrations, numeric_value,
+    parse_open_meteo_daily_means, parse_station_payload, pollutant_subindices,
+)
 
 
 class AQIUtilsTests(unittest.TestCase):
