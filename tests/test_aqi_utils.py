@@ -1,6 +1,6 @@
 import unittest
 
-from aqi_utils import aqi_category, numeric_value, parse_station_payload, pollutant_subindices
+from aqi_utils import (\n    aqi_category, cpcb_aqi_from_concentrations, numeric_value,\n    parse_open_meteo_daily_means, parse_station_payload, pollutant_subindices,\n)
 
 
 class AQIUtilsTests(unittest.TestCase):
@@ -33,6 +33,30 @@ class AQIUtilsTests(unittest.TestCase):
         self.assertIsNone(numeric_value("n/a"))
         self.assertIsNone(numeric_value(float("nan")))
         self.assertIsNone(numeric_value(None))
+
+
+    def test_open_meteo_daily_means_uses_target_local_date(self):
+        payload = {
+            "hourly": {
+                "time": ["2026-12-17T00:00", "2026-12-17T03:00", "2026-12-18T00:00"],
+                "pm2_5": [20, 40, 100],
+                "pm10": [30, 50, 120],
+                "nitrogen_dioxide": [10, 20, 40],
+                "sulphur_dioxide": [5, 15, 25],
+            }
+        }
+        result = parse_open_meteo_daily_means(payload, "2026-12-17")
+        self.assertEqual(result["PM 2.5"], 30)
+        self.assertEqual(result["PM 10"], 40)
+        self.assertEqual(result["NO2"], 15)
+        self.assertEqual(result["SO2"], 10)
+
+    def test_cpcb_aqi_requires_three_pollutants_and_particulate(self):
+        self.assertIsNone(cpcb_aqi_from_concentrations({"NO2": 20, "SO2": 10, "NH3": 50}))
+        result = cpcb_aqi_from_concentrations({
+            "PM 2.5": 30, "PM 10": 50, "NO2": 40, "SO2": 20
+        })
+        self.assertEqual(result, 50)
 
     def test_pollutant_values_are_subindices(self):
         station = {
