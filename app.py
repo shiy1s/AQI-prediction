@@ -5,59 +5,76 @@ import requests
 import streamlit as st
 from pathlib import Path
 
-# ----------------------------- Page setup -----------------------------
-st.set_page_config(
-    page_title="AirSense AI",
-    page_icon="🌿",
-    layout="wide",
-)
+from aqi_utils import aqi_category, numeric_value, parse_station_payload, pollutant_subindices
+
+st.set_page_config(page_title="AirSense AI | Live AQI", page_icon="🌿", layout="wide", initial_sidebar_state="expanded")
 
 ROOT = Path(__file__).resolve().parent
 DATA_PATH = ROOT / "AQI_Combined_Dataset.csv"
 MODEL_PATH = ROOT / "aqi_model.pkl"
 LIVE_AQI_URL = "https://api.dharun.dev/v1/air-quality"
+LIVE_CITIES = ["Bengaluru", "Chennai", "Delhi", "Kolkata", "Mumbai"]
 
-# ----------------------------- Data loading ----------------------------
-@st.cache_data
+
+@st.cache_data(show_spinner=False)
 def load_data():
-    df = pd.read_csv(DATA_PATH)
-    df["Timestamp"] = pd.to_datetime(
-        df["Timestamp"], format="mixed", errors="coerce"
-    )
-    df = df.dropna(subset=["Timestamp", "City"])
-    return df.sort_values("Timestamp")
+    if not DATA_PATH.exists():
+        raise FileNotFoundError(f"Dataset not found: {DATA_PATH.name}")
+    frame = pd.read_csv(DATA_PATH)
+    required = {"Timestamp", "City"}
+    missing = required.difference(frame.columns)
+    if missing:
+        raise ValueError(f"Dataset is missing required columns: {', '.join(sorted(missing))}")
+    frame["Timestamp"] = pd.to_datetime(frame["Timestamp"], format="mixed", errors="coerce")
+    frame = frame.dropna(subset=["Timestamp", "City"])
+    if frame.empty:
+        raise ValueError("The historical dataset contains no valid dated records.")
+    return frame.sort_values("Timestamp").reset_index(drop=True)
 
 
-@st.cache_resource
+@st.cache_resource(show_spinner=False)
 def load_model_package():
-    return joblib.load(MODEL_PATH)
+    if not MODEL_PATH.exists():
+        raise FileNotFoundError(f"Trained model not found: {MODEL_PATH.name}")
+    package = joblib.load(MODEL_PATH)
+    required = {"model", "scaler", "feature_columns", "pollutants", "medians", "city_columns"}
+    if not isinstance(package, dict) or not required.issubset(package):
+        raise ValueError("The saved model package is incomplete or has an unsupported format.")
+    expected_pollutants = ["PM 2.5", "PM 10", "NO2", "NH3", "SO2"]
+    features = list(package["feature_columns"])
+    pollutants = list(package["pollutants"])
+    city_features = list(package["city_columns"])
+    if pollutants != expected_pollutants:
+        raise ValueError("The model's pollutant feature order does not match the app.")
+    if len(features) != len(set(features)):
+        raise ValueError("The model feature list contains duplicate columns.")
+    if not set(expected_pollutants + ["AQI"] + city_features).issubset(set(features)):
+        raise ValueError("The model feature list is missing required input columns.")
+    if not set(expected_pollutants).issubset(set(package["medians"])):
+        raise ValueError("The model package is missing default pollutant values.")
+    scaler_features = getattr(package["scaler"], "n_features_in_", len(expected_pollutants))
+    model_features = getattr(package["model"], "n_features_in_", len(features))
+    if scaler_features != len(expected_pollutants) or model_features != len(features):
+        raise ValueError("The saved model or scaler input dimensions do not match the app.")
+    return package
 
 
-@st.cache_data(ttl=900)
+@st.cache_data(ttl=600, show_spinner=False)
 def fetch_live_aqi(city_name):
-    """Fetch CPCB station AQI and pollutant sub-indices for one city."""
     response = requests.get(
         LIVE_AQI_URL,
         params={"city": city_name},
-        timeout=15,
+        timeout=(5, 15),
+        headers={"Accept": "application/json", "User-Agent": "AirSense-AI/1.0"},
     )
     response.raise_for_status()
-    payload = response.json()
-
-    if payload.get("error"):
-        message = payload["error"].get("message", "The AQI service returned an error.")
-        raise RuntimeError(message)
-
-    stations = payload.get("data", [])
-    if not isinstance(stations, list):
-        raise ValueError("Unexpected response format from the live AQI service.")
-    return stations
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise ValueError("The live AQI service returned invalid JSON.") from exc
+    return parse_station_payload(payload)
 
 
-df = load_data()
-model_package = load_model_package()
-
-# ------------------------------- Styling -------------------------------
 st.markdown(
     """
     <style>
@@ -65,132 +82,145 @@ st.markdown(
     [data-testid="stSidebar"] { background: #0d2a21; }
     [data-testid="stMetric"] {
         background: #10382b; border: 1px solid #1d5942;
-        padding: 16px; border-radius: 12px;
+        padding: 15px 16px; border-radius: 12px;
     }
-    div[data-testid="stSelectbox"] label,
-    div[data-testid="stNumberInput"] label { color: #d8e8df; }
+    [data-testid="stMetricLabel"] { color: #c6ddd0; }
     h1, h2, h3 { color: #f4f7f5; }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-# ------------------------------- Sidebar -------------------------------
 st.sidebar.title("🌿 AirSense AI")
-st.sidebar.caption("Air quality insights and next-day forecasting")
-available_cities = sorted(df["City"].dropna().unique().tolist())
-city = st.sidebar.selectbox("Historical city", available_cities)
+st.sidebar.caption("Live air quality • Historical insights • ML forecast")
 
-# ------------------------------- Header ---------------------------------
-st.title("AirSense AI")
-st.caption("Air Quality Monitoring & Next-Day AQI Prediction")
+try:
+    df = load_data()
+except (OSError, ValueError, pd.errors.ParserError) as error:
+    st.error(f"Historical data could not be loaded: {error}")
+    st.stop()
 
-# ----------------------------- Live monitoring --------------------------
-st.subheader("Live AQI monitoring")
-st.caption(
-    "Latest available readings from CPCB monitoring stations. "
-    "Station updates are provided by the data source and may not be instantaneous."
-)
+try:
+    model_package = load_model_package()
+except Exception as error:
+    st.error(f"The trained model could not be loaded: {error}")
+    st.stop()
 
-live_cities = ["Bengaluru", "Chennai", "Delhi", "Kolkata", "Mumbai"]
-live_city_col, refresh_col = st.columns([3, 1])
-with live_city_col:
-    live_city = st.selectbox("Live AQI city", live_cities)
+available_cities = sorted(df["City"].astype(str).unique().tolist())
+historical_city = st.sidebar.selectbox("Historical city", available_cities)
+st.sidebar.markdown("---")
+st.sidebar.caption("Live readings are sourced from CPCB monitoring stations via data.gov.in.")
+
+st.title("🌿 AirSense AI")
+st.caption("Live Air Quality Monitoring & Next-Day AQI Estimation")
+
+# Primary feature: live CPCB station AQI
+st.header("Live Air Quality Dashboard")
+st.markdown("The latest available AQI reported by CPCB monitoring stations. Choose a city and station to inspect current conditions.")
+
+city_col, refresh_col = st.columns([4, 1])
+with city_col:
+    live_city = st.selectbox("Select a city", LIVE_CITIES, key="live_city")
 with refresh_col:
     st.write("")
-    st.write("")
-    refresh_live = st.button("Refresh live data", use_container_width=True)
+    refresh_clicked = st.button("↻ Refresh", use_container_width=True)
 
-if refresh_live:
+if refresh_clicked:
     fetch_live_aqi.clear()
 
 try:
-    live_stations = fetch_live_aqi(live_city)
+    with st.spinner(f"Loading live station readings for {live_city}..."):
+        stations = fetch_live_aqi(live_city)
 
-    if not live_stations:
-        st.warning(f"No CPCB station readings were returned for {live_city}.")
+    if not stations:
+        st.warning(f"No station readings are currently available for {live_city}. Try another city or refresh later.")
     else:
-        station_names = [
-            str(item.get("station", f"Station {index + 1}"))
-            for index, item in enumerate(live_stations)
-        ]
-        selected_station_name = st.selectbox(
+        def station_label(index):
+            item = stations[index]
+            name = str(item.get("station") or f"Station {index + 1}")
+            value = numeric_value(item.get("aqi"))
+            value_text = f"AQI {value:.0f}" if value is not None else "AQI unavailable"
+            return f"{name} · {value_text}"
+
+        station_index = st.selectbox(
             "Monitoring station",
-            station_names,
-            key="live_station_select",
+            options=list(range(len(stations))),
+            format_func=station_label,
+            key=f"station_choice_{live_city}",
         )
-        selected_station = next(
-            (
-                item for item in live_stations
-                if str(item.get("station", "")) == selected_station_name
-            ),
-            live_stations[0],
-        )
+        station = stations[station_index]
+        station_name = str(station.get("station") or f"Station {station_index + 1}")
+        aqi_value = numeric_value(station.get("aqi"))
+        category = str(station.get("category") or aqi_category(aqi_value))
+        updated_at = str(station.get("last_update") or "Not provided by source")
 
-        aqi_value = selected_station.get("aqi")
-        category = selected_station.get("category", "Not available")
-        last_update = selected_station.get("last_update", "Not available")
-
+        st.markdown("### Current station conditions")
         aqi_col, category_col, update_col = st.columns(3)
-        aqi_col.metric(
-            "Current station AQI",
-            f"{aqi_value}" if aqi_value is not None else "N/A",
-        )
-        category_col.metric("AQI category", str(category))
-        update_col.metric("Last updated", str(last_update))
+        aqi_col.metric("Live AQI", f"{aqi_value:.0f}" if aqi_value is not None else "N/A")
+        category_col.metric("Air quality category", category)
+        update_col.metric("Source update time", updated_at)
+        st.caption(f"Selected station: {station_name}")
 
-        st.caption(f"Station: {selected_station_name}")
-
-        pollutant_data = selected_station.get("pollutants") or {}
-        pollutant_labels = {
-            "PM2.5": "PM2.5",
-            "PM10": "PM10",
-            "NO2": "NO₂",
-            "SO2": "SO₂",
-            "CO": "CO",
-            "OZONE": "Ozone",
-            "NH3": "NH₃",
-        }
-        pollutant_values = []
-        for key, label in pollutant_labels.items():
-            details = pollutant_data.get(key) or {}
-            value = details.get("avg")
-            if value is not None:
-                pollutant_values.append((label, value))
-
-        st.markdown("**Pollutant sub-indices**")
-        if pollutant_values:
-            metric_columns = st.columns(min(len(pollutant_values), 4))
-            for index, (label, value) in enumerate(pollutant_values):
-                metric_columns[index % len(metric_columns)].metric(label, str(value))
+        subindices = pollutant_subindices(station)
+        st.markdown("#### Pollutant sub-indices")
+        if subindices:
+            pollutant_cols = st.columns(min(4, len(subindices)))
+            for index, (label, value) in enumerate(subindices):
+                pollutant_cols[index % len(pollutant_cols)].metric(label, f"{value:.1f}")
         else:
-            st.info("Pollutant sub-index values are not available for this station.")
+            st.info("The selected station has no pollutant sub-index values in this response.")
+
+        latitude = numeric_value(station.get("latitude"))
+        longitude = numeric_value(station.get("longitude"))
+        if latitude is not None and longitude is not None:
+            st.map(
+                pd.DataFrame({"latitude": [latitude], "longitude": [longitude]}),
+                size=150,
+                alt=f"Location of {station_name}",
+            )
+
+        station_rows = []
+        for item in stations:
+            station_aqi = numeric_value(item.get("aqi"))
+            station_rows.append({
+                "Station": item.get("station", "Unknown station"),
+                "AQI": station_aqi,
+                "Category": item.get("category") or aqi_category(station_aqi),
+                "Last updated": item.get("last_update", "Not available"),
+            })
+        station_table = pd.DataFrame(station_rows).sort_values("AQI", na_position="last")
+        with st.expander(f"Compare all {len(station_table)} stations in {live_city}"):
+            st.dataframe(station_table, use_container_width=True, hide_index=True)
 
         st.caption(
-            "Source: CPCB monitoring stations via data.gov.in and India API. "
-            "Pollutant values above are AQI sub-indices, not raw pollutant "
-            "concentrations (µg/m³ or mg/m³). "
-            "[API documentation](https://api.dharun.dev/docs/air-quality)."
+            "Source: CPCB monitoring stations via data.gov.in, accessed through the India Air Quality API. "
+            "The API refreshes its source data hourly. Pollutant values shown here are AQI sub-indices, "
+            "not raw pollutant concentrations."
         )
-except requests.RequestException as error:
+        st.markdown(
+            "[API documentation](https://api.dharun.dev/docs/air-quality) · "
+            "[CPCB open-data catalogue](https://data.gov.in/catalog/real-time-air-quality-index)"
+        )
+except requests.exceptions.Timeout:
+    st.error("The live AQI service timed out. Please refresh or try again later.")
+except requests.exceptions.HTTPError as error:
+    status = error.response.status_code if error.response is not None else "unknown"
+    st.error(f"The live AQI service returned HTTP {status}. Please try again later.")
+except requests.exceptions.RequestException as error:
     st.error(f"Could not connect to the live AQI service: {error}")
-except (ValueError, RuntimeError, KeyError) as error:
+except (ValueError, RuntimeError, KeyError, TypeError) as error:
     st.error(f"Live AQI data could not be displayed: {error}")
 
 st.divider()
 
-# -------------------------- Historical analysis ------------------------
-city_data = df[df["City"] == city].sort_values("Timestamp")
-st.subheader(f"Historical air quality — {city}")
-
-m1, m2, m3 = st.columns(3)
-m1.metric("Historical records", f"{len(city_data):,}")
+# Historical analysis
+st.header("Historical Air Quality Analysis")
+city_data = df[df["City"].astype(str) == historical_city].sort_values("Timestamp")
+metric1, metric2, metric3 = st.columns(3)
+metric1.metric("Historical records", f"{len(city_data):,}")
 latest_date = city_data["Timestamp"].max()
-m2.metric(
-    "Latest dataset date",
-    latest_date.strftime("%d %b %Y") if pd.notna(latest_date) else "Unavailable",
-)
-m3.metric("Selected city", city)
+metric2.metric("Latest dataset date", latest_date.strftime("%d %b %Y") if pd.notna(latest_date) else "Unavailable")
+metric3.metric("Selected city", historical_city)
 
 pollutant_columns = {
     "PM2.5": "PM2.5 (µg/m³)",
@@ -199,109 +229,102 @@ pollutant_columns = {
     "SO₂": "SO2 (µg/m³)",
     "CO": "CO (mg/m³)",
     "Ozone": "Ozone (µg/m³)",
+    "NH₃": "NH3 (µg/m³)",
 }
 available_pollutants = {
-    label: column
-    for label, column in pollutant_columns.items()
-    if column in city_data.columns
+    label: column for label, column in pollutant_columns.items()
+    if column in city_data.columns and city_data[column].notna().any()
 }
 if available_pollutants:
-    selected_label = st.selectbox(
-        "Choose a pollutant", list(available_pollutants.keys())
-    )
+    selected_label = st.selectbox("Choose a pollutant trend", list(available_pollutants))
     selected_column = available_pollutants[selected_label]
-    chart_data = city_data[["Timestamp", selected_column]].dropna()
-    if chart_data.empty:
-        st.warning("There are no recorded values for this pollutant and city.")
-    else:
-        fig = px.line(
+    chart_data = city_data[["Timestamp", selected_column]].copy()
+    chart_data[selected_column] = pd.to_numeric(chart_data[selected_column], errors="coerce")
+    chart_data = chart_data.dropna()
+    if not chart_data.empty:
+        figure = px.line(
             chart_data,
             x="Timestamp",
             y=selected_column,
-            title=f"{selected_label} trend — {city}",
+            title=f"{selected_label} concentration over time — {historical_city}",
             template="plotly_dark",
         )
-        fig.update_layout(
+        figure.update_layout(
             paper_bgcolor="#071b16",
             plot_bgcolor="#071b16",
             font_color="#f4f7f5",
             title_font_color="#f4f7f5",
+            xaxis_title="Date",
+            yaxis_title=selected_column,
         )
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(figure, use_container_width=True)
+    else:
+        st.info("No valid values are available for this pollutant and city.")
 else:
-    st.error("The expected pollutant columns were not found in the dataset.")
+    st.warning("No supported pollutant columns with valid observations were found for this city.")
 
-# --------------------------- Manual prediction --------------------------
 st.divider()
-st.subheader("Tomorrow's AQI prediction")
+
+# Machine-learning estimate (separate from live CPCB data)
+st.header("Machine Learning: Next-Day AQI Estimate")
 st.caption(
-    "Enter the current AQI and pollutant readings. The trained Random Forest "
-    "model estimates the next day's AQI; it does not retrieve live readings."
+    "Enter raw pollutant concentrations and the current AQI. The saved Random Forest model "
+    "estimates the next day's AQI. This is separate from the live CPCB measurement above."
 )
 
-model_city_columns = model_package["city_columns"]
+model_city_columns = list(model_package["city_columns"])
 model_cities = ["Bengaluru"] + model_city_columns
-unsupported_cities = {"Kochi"}
-prediction_cities = [name for name in model_cities if name not in unsupported_cities]
+prediction_cities = [name for name in model_cities if name in available_cities]
+if not prediction_cities:
+    prediction_cities = model_cities
 
+medians = model_package["medians"]
 with st.form("prediction_form"):
     prediction_city = st.selectbox("Prediction city", prediction_cities)
     left, right = st.columns(2)
-    medians = model_package["medians"]
     with left:
-        pm25 = st.number_input(
-            "PM2.5 (µg/m³)", min_value=0.0, max_value=1000.0,
-            value=float(medians["PM 2.5"]), step=1.0
-        )
-        pm10 = st.number_input(
-            "PM10 (µg/m³)", min_value=0.0, max_value=2000.0,
-            value=float(medians["PM 10"]), step=1.0
-        )
-        no2 = st.number_input(
-            "NO₂ (µg/m³)", min_value=0.0, max_value=1000.0,
-            value=float(medians["NO2"]), step=1.0
-        )
+        pm25 = st.number_input("PM2.5 (µg/m³)", min_value=0.0, max_value=1000.0, value=float(medians["PM 2.5"]), step=1.0)
+        pm10 = st.number_input("PM10 (µg/m³)", min_value=0.0, max_value=2000.0, value=float(medians["PM 10"]), step=1.0)
+        no2 = st.number_input("NO₂ (µg/m³)", min_value=0.0, max_value=1000.0, value=float(medians["NO2"]), step=1.0)
     with right:
-        nh3 = st.number_input(
-            "NH₃ (µg/m³)", min_value=0.0, max_value=1000.0,
-            value=float(medians["NH3"]), step=1.0
-        )
-        so2 = st.number_input(
-            "SO₂ (µg/m³)", min_value=0.0, max_value=1000.0,
-            value=float(medians["SO2"]), step=1.0
-        )
-        current_aqi = st.number_input(
-            "Current AQI", min_value=0.0, max_value=500.0,
-            value=100.0, step=1.0
-        )
-    submitted = st.form_submit_button(
-        "Predict tomorrow's AQI", type="primary", use_container_width=True
-    )
+        nh3 = st.number_input("NH₃ (µg/m³)", min_value=0.0, max_value=1000.0, value=float(medians["NH3"]), step=1.0)
+        so2 = st.number_input("SO₂ (µg/m³)", min_value=0.0, max_value=1000.0, value=float(medians["SO2"]), step=1.0)
+        current_aqi = st.number_input("Current AQI", min_value=0.0, max_value=500.0, value=100.0, step=1.0)
+    submitted = st.form_submit_button("Estimate tomorrow's AQI", type="primary", use_container_width=True)
 
 if submitted:
-    pollutant_values = pd.DataFrame(
-        [[pm25, pm10, no2, nh3, so2]],
-        columns=model_package["pollutants"],
-    )
-    scaled_values = model_package["scaler"].transform(pollutant_values)
-    model_input = pd.DataFrame(
-        0.0, index=[0], columns=model_package["feature_columns"]
-    )
-    for index, name in enumerate(model_package["pollutants"]):
-        model_input.loc[0, name] = scaled_values[0, index]
-    model_input.loc[0, "AQI"] = current_aqi
-    if prediction_city in model_city_columns:
-        model_input.loc[0, prediction_city] = 1.0
+    try:
+        pollutant_frame = pd.DataFrame(
+            [[pm25, pm10, no2, nh3, so2]],
+            columns=model_package["pollutants"],
+        )
+        scaled = model_package["scaler"].transform(pollutant_frame)
+        model_input = pd.DataFrame(0.0, index=[0], columns=model_package["feature_columns"])
+        for index, feature in enumerate(model_package["pollutants"]):
+            model_input.loc[0, feature] = scaled[0, index]
+        model_input.loc[0, "AQI"] = current_aqi
+        if prediction_city in model_city_columns:
+            model_input.loc[0, prediction_city] = 1.0
 
-    prediction = float(model_package["model"].predict(model_input)[0])
-    st.success(f"Predicted AQI for tomorrow: **{prediction:.1f}**")
-    st.caption(
-        f"City: {prediction_city} · Model: Random Forest · "
-        "Result based on the values entered above."
-    )
+        estimate = float(model_package["model"].predict(model_input)[0])
+        if not pd.notna(estimate):
+            raise ValueError("The model returned an invalid prediction.")
+        st.success(f"Estimated AQI for tomorrow: **{estimate:.1f} — {aqi_category(estimate)}**")
+        st.caption(
+            f"City: {prediction_city} · Model: Random Forest · "
+            "This is an estimate, not an official AQI reading."
+        )
+    except Exception as error:
+        st.error(f"Prediction could not be generated: {error}")
 
 st.caption(
-    "Note: Model predictions are estimates, not official CPCB measurements. "
-    "The prediction is only supported for the cities represented by the "
-    "trained model."
+    "Model limitations: the forecast depends on manually entered raw pollutant concentrations and "
+    "the current AQI. The live API returns AQI sub-indices rather than raw concentrations, so its "
+    "values are intentionally not passed into this model. Kochi is not supported by the trained model."
+)
+
+st.divider()
+st.caption(
+    "AirSense AI · Data sources: CPCB / data.gov.in via India Air Quality API · "
+    "Historical dataset and trained Random Forest model"
 )
