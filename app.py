@@ -330,9 +330,9 @@ else:
                 "is used for that feature."
             )
             st.caption(
-                "Source: Open-Meteo Air Quality API, based on Copernicus CAMS atmospheric-composition "
-                "forecast data. These are modeled grid estimates, not direct CPCB station measurements. "
-                "Today's daily average uses the forecast samples returned for the full local date."
+                "Source: Open-Meteo Air Quality API / Copernicus CAMS (CC BY 4.0). These are modeled grid "
+                "estimates, not direct CPCB station measurements. Today's daily average uses the "
+                "forecast samples returned for the local date."
             )
             st.markdown("[Open-Meteo API documentation](https://open-meteo.com/en/docs/air-quality-api)")
     except requests.exceptions.Timeout:
@@ -458,9 +458,9 @@ else:
             st.error(f"Prediction could not be generated: {error}")
     
     st.caption(
-        "Model limitations: the forecast depends on manually entered raw pollutant concentrations and "
-        "the current AQI. The live API returns AQI sub-indices rather than raw concentrations, so its "
-        "values are intentionally not passed into this model. Kochi is not supported by the trained model."
+        "This optional form uses manually entered raw pollutant concentrations and current AQI. "
+        "For the automatic forecast, Open-Meteo provides modeled pollutant concentrations; the separate "
+        "CPCB station feed above provides AQI sub-indices and is not used as model input."
     )
     
     st.divider()
