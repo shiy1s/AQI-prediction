@@ -1,11 +1,16 @@
 import joblib
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import pandas as pd
 import plotly.express as px
 import requests
 import streamlit as st
 from pathlib import Path
 
-from aqi_utils import aqi_category, numeric_value, parse_station_payload, pollutant_subindices
+from aqi_utils import (
+    aqi_category, cpcb_aqi_from_concentrations, numeric_value,
+    parse_open_meteo_daily_means, parse_station_payload, pollutant_subindices,
+)
 
 st.set_page_config(page_title="AirSense AI | Live AQI", page_icon="🌿", layout="wide", initial_sidebar_state="expanded")
 
@@ -13,6 +18,15 @@ ROOT = Path(__file__).resolve().parent
 DATA_PATH = ROOT / "AQI_Combined_Dataset.csv"
 MODEL_PATH = ROOT / "aqi_model.pkl"
 LIVE_AQI_URL = "https://api.dharun.dev/v1/air-quality"
+OPEN_METEO_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
+CITY_COORDINATES = {
+    "Bengaluru": (12.9716, 77.5946),
+    "Chennai": (13.0827, 80.2707),
+    "Delhi": (28.6139, 77.2090),
+    "Kolkata": (22.5726, 88.3639),
+    "Mumbai": (19.0760, 72.8777),
+}
+INDIA_TIMEZONE = "Asia/Kolkata"
 LIVE_CITIES = ["Bengaluru", "Chennai", "Delhi", "Kolkata", "Mumbai"]
 
 
@@ -73,6 +87,32 @@ def fetch_live_aqi(city_name):
     except ValueError as exc:
         raise ValueError("The live AQI service returned invalid JSON.") from exc
     return parse_station_payload(payload)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_open_meteo_daily(city_name, target_date):
+    """Fetch CAMS forecast concentrations and average samples for today's India date."""
+    if city_name not in CITY_COORDINATES:
+        raise ValueError(f"No coordinates are configured for {city_name}.")
+    latitude, longitude = CITY_COORDINATES[city_name]
+    response = requests.get(
+        OPEN_METEO_URL,
+        params={
+            "latitude": latitude,
+            "longitude": longitude,
+            "hourly": "pm2_5,pm10,nitrogen_dioxide,sulphur_dioxide",
+            "timezone": INDIA_TIMEZONE,
+            "forecast_days": 2,
+        },
+        timeout=(5, 20),
+        headers={"Accept": "application/json", "User-Agent": "AirSense-AI/1.0"},
+    )
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise ValueError("Open-Meteo returned invalid JSON.") from exc
+    return parse_open_meteo_daily_means(payload, target_date)
 
 
 st.markdown(
@@ -136,6 +176,7 @@ with refresh_col:
 
 if refresh_clicked:
     fetch_live_aqi.clear()
+    fetch_open_meteo_daily.clear()
 
 try:
     with st.spinner(f"Loading live station readings for {live_city}..."):
@@ -220,6 +261,90 @@ except requests.exceptions.RequestException as error:
 except (ValueError, RuntimeError, KeyError, TypeError) as error:
     st.error(f"Live AQI data could not be displayed: {error}")
 
+# Automatic next-day model estimate from Open-Meteo pollutant concentrations.
+st.header("AI Forecast: Tomorrow's AQI")
+st.caption(
+    "AirSense AI averages today's CAMS forecast pollutant concentrations, calculates a CPCB-style "
+    "AQI from those concentrations, and passes the inputs through the existing trained Random Forest model."
+)
+
+if model_package is None:
+    st.warning("The next-day estimate is unavailable because the trained model could not be loaded.")
+else:
+    india_today = datetime.now(ZoneInfo(INDIA_TIMEZONE)).date().isoformat()
+    try:
+        with st.spinner(f"Fetching today's modeled pollutant concentrations for {live_city}..."):
+            daily_concentrations = fetch_open_meteo_daily(live_city, india_today)
+
+        current_aqi_for_model = cpcb_aqi_from_concentrations(daily_concentrations)
+        if current_aqi_for_model is None:
+            st.warning(
+                "The API did not return enough valid pollutant values to calculate a CPCB-style AQI. "
+                "At least three pollutants, including PM2.5 or PM10, are required."
+            )
+        else:
+            model_medians = model_package["medians"]
+            # Open-Meteo does not provide NH3 for India; use the training median, matching
+            # the original model preprocessing for missing pollutant values.
+            model_pollutants = {
+                pollutant: daily_concentrations.get(pollutant, float(model_medians[pollutant]))
+                for pollutant in model_package["pollutants"]
+            }
+            pollutant_frame = pd.DataFrame(
+                [[model_pollutants[name] for name in model_package["pollutants"]]],
+                columns=model_package["pollutants"],
+            )
+            scaled = model_package["scaler"].transform(pollutant_frame)
+            model_input = pd.DataFrame(
+                0.0, index=[0], columns=model_package["feature_columns"]
+            )
+            for index, feature in enumerate(model_package["pollutants"]):
+                model_input.loc[0, feature] = scaled[0, index]
+            model_input.loc[0, "AQI"] = current_aqi_for_model
+            if live_city in model_package["city_columns"]:
+                model_input.loc[0, live_city] = 1.0
+
+            tomorrow_estimate = float(model_package["model"].predict(model_input)[0])
+            if not pd.notna(tomorrow_estimate):
+                raise ValueError("The trained model returned an invalid estimate.")
+
+            st.success(
+                f"Estimated AQI for tomorrow: **{tomorrow_estimate:.1f} — "
+                f"{aqi_category(tomorrow_estimate)}**"
+            )
+            metric_columns = st.columns(4)
+            display_values = [
+                ("PM2.5", "PM 2.5"),
+                ("PM10", "PM 10"),
+                ("NO₂", "NO2"),
+                ("SO₂", "SO2"),
+            ]
+            for column, (label, key) in zip(metric_columns, display_values):
+                value = daily_concentrations.get(key)
+                column.metric(label, f"{value:.2f} µg/m³" if value is not None else "Unavailable")
+
+            st.metric("CPCB-style AQI calculated from API concentrations", f"{current_aqi_for_model:.1f}")
+            st.caption(
+                f"City: {live_city} · Input date: {india_today} · Model: existing Random Forest. "
+                "NH₃ is unavailable from Open-Meteo for India, so the model's saved training median "
+                "is used for that feature."
+            )
+            st.caption(
+                "Source: Open-Meteo Air Quality API, based on Copernicus CAMS atmospheric-composition "
+                "forecast data. These are modeled grid estimates, not direct CPCB station measurements. "
+                "Today's daily average uses the forecast samples returned for the full local date."
+            )
+            st.markdown("[Open-Meteo API documentation](https://open-meteo.com/en/docs/air-quality-api)")
+    except requests.exceptions.Timeout:
+        st.error("Open-Meteo timed out. Use Refresh or try again later.")
+    except requests.exceptions.HTTPError as error:
+        status = error.response.status_code if error.response is not None else "unknown"
+        st.error(f"Open-Meteo returned HTTP {status}. Please try again later.")
+    except requests.exceptions.RequestException as error:
+        st.error(f"Could not connect to Open-Meteo: {error}")
+    except (ValueError, RuntimeError, KeyError, TypeError) as error:
+        st.error(f"The automatic AQI estimate could not be generated: {error}")
+
 st.divider()
 
 # Historical analysis
@@ -281,10 +406,10 @@ else:
 if model_package is None:
     st.warning(f"Next-day model estimate is unavailable: {model_load_error or 'model not loaded'}.")
 else:
-    st.header("Machine Learning: Next-Day AQI Estimate")
+    st.header("Manual Next-Day AQI Estimate (Optional)")
     st.caption(
-        "Enter raw pollutant concentrations and the current AQI. The saved Random Forest model "
-        "estimates the next day's AQI. This is separate from the live CPCB measurement above."
+        "Use this optional form to test custom pollutant inputs. The automatic Open-Meteo forecast above "
+        "already runs the saved Random Forest model using API-based pollutant concentrations."
     )
     
     model_city_columns = list(model_package["city_columns"])
