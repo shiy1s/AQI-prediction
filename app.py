@@ -64,7 +64,7 @@ def load_model_package():
         raise ValueError("The model feature list contains duplicate columns.")
     if not set(expected_pollutants + ["AQI"] + city_features).issubset(set(features)):
         raise ValueError("The model feature list is missing required input columns.")
-    if not set(expected_pollutants).issubset(set(package["medians"])):
+    if not set(expected_pollutants).issubset(set(package["medians"].index if hasattr(package["medians"], "index") else package["medians"].keys())):
         raise ValueError("The model package is missing default pollutant values.")
     scaler_features = getattr(package["scaler"], "n_features_in_", len(expected_pollutants))
     model_features = getattr(package["model"], "n_features_in_", len(features))
